@@ -40,10 +40,14 @@ function office() {
   const send = (recipient: string) => call("postMessage", {
     sender: "owner", channel: "dm", recipient, body: "private text",
   }, owner);
+  const muse = { ...task, viewer: { source: "local", isOwner: true, delegate: "agent" } };
+  const claim = async () => await call("claimMuseNotifications", {}, muse) as {
+    items: { target: string; museId: string; attempt: number; text: string }[];
+  };
   const report = (attempt: number, ok: boolean) => call("reportNotifyResult", {
     messageId: 1, target: "grails-tim", attempt, ok, error: ok ? "" : "offline",
-  });
-  return { db, agent, calls, owner, call, send, report };
+  }, muse);
+  return { db, agent, calls, owner, muse, call, send, report, claim };
 }
 
 test("relay lookup cannot acknowledge its own DM or suppress re-notification", async () => {
@@ -59,55 +63,91 @@ test("relay lookup cannot acknowledge its own DM or suppress re-notification", a
   expect(calls).toHaveLength(2);
 });
 
-test("an early failure survives spawn completion and late reports cannot overwrite a retry", async () => {
-  const { db, agent, owner, call, send, report } = office();
-  const spawn = agent.spawnTask;
-  agent.spawnTask = async (brief) => {
-    expect(brief).toContain("target=grails-tim");
-    expect(brief).not.toContain("private text");
-    await report(1, false);
-    return spawn(brief);
-  };
+test("the owner Muse claims the exact @ target once, without a detached task", async () => {
+  const { call, owner, claim, calls, report } = office();
+  await call("postMessage", { sender: "owner", body: "@grails tim 22" }, owner);
+  expect(calls).toHaveLength(0);
+  const delivered = (await Promise.all([claim(), claim()])).flatMap((r) => r.items);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]).toMatchObject({
+    target: "grails-tim", attempt: 1,
+    museId: "muse1rgghvxy9l4r2ew47y2h304tup85r8ec2hsq9mae07ruhjjwzh5mqy9talq",
+  });
+  expect(delivered[0]?.text).toContain("群聊的消息 #1");
+  expect(delivered[0]?.text).not.toContain("22");
+  await expect(call("renotify", { messageId: 1 }, owner)).rejects.toThrow();
+  expect(await report(1, true)).toEqual({ ok: true });
+  expect(await report(1, false)).toEqual({ ok: false });
+  expect((await claim()).items).toHaveLength(0);
+});
+
+test("no outbox access from a page, connection or detached task", async () => {
+  const { call, owner, send, claim } = office();
   await send("grails-tim");
-  const rows = () => db.select().from(schema.notifications).all();
-  expect(rows()[0]).toMatchObject({ state: "failed", error: "offline" });
-  agent.spawnTask = spawn;
-  await call("renotify", { messageId: 1 }, owner);
-  expect(await report(1, true)).toEqual({ ok: false });
-  expect(rows()[0]).toMatchObject({ state: "queued", attempts: 2 });
-  await report(2, true);
-  expect(rows()[0]).toMatchObject({ state: "contacted", error: "" });
+  await expect(call("claimMuseNotifications")).rejects.toThrow();
+  await expect(call("claimMuseNotifications", {}, owner)).rejects.toThrow();
+  const peer = { ...owner, viewer: { source: "peer", isOwner: false, delegate: "agent" } };
+  await expect(call("claimMuseNotifications", {}, peer)).rejects.toThrow();
+  const { items } = await claim();
+  expect(items).toHaveLength(1);
+  expect(items[0]?.text).not.toContain("private text");
+  await expect(call("reportNotifyResult", { messageId: 1, target: "grails-tim", ok: true })).rejects.toThrow();
 });
 
-test("a running task for other targets does not suppress a failed peer's retry", async () => {
-  const { db, calls, owner, call, report } = office();
+test("read marks, unknown mentions and disabled notifications cannot leak into delivery", async () => {
+  const { db, call, owner, claim, muse } = office();
   await call("postMessage", { sender: "owner", body: "group" }, owner);
-  await report(1, false);
-  await db.update(schema.notifications).set({ updatedAt: new Date(Date.now() - 301_000) });
-  await call("getState", {}, owner);
-  expect(calls).toHaveLength(2);
-  expect(calls[1]).toContain("target=grails-tim");
-  expect(calls[1]).not.toContain("target=grils-tien");
-  expect(calls[1]).not.toContain("target=littel-marlene");
+  await call("postMessage", { sender: "owner", body: "@someone" }, owner);
+  await call("postMessage", { sender: "owner", body: "@grails tim", notify: false }, owner);
+  await call("postMessage", { sender: "doushabao", body: "reply" }, muse);
+  await db.insert(schema.seenMarks).values({ nodeId: "grails-tim", convKey: "group", seenAt: new Date() });
+  expect((await claim()).items.map((r) => r.target).sort()).toEqual(["grils-tien", "littel-marlene"]);
+  expect((await claim()).items).toHaveLength(0);
 });
 
-for (const failureKind of ["no_send_tool", "permission_denied"]) {
-  test(`${failureKind} is visible without automatic retries and allows manual recovery`, async () => {
-    const { db, owner, send, call, calls, report } = office();
+test("the owner schedule retries only confirmed transient failures without page polling", async () => {
+  const { db, call, muse, send, report, claim } = office();
+  await send("grails-tim");
+  const schedule = { ...muse, viewer: { ...muse.viewer, delegate: "schedule" } };
+  expect(await call("claimMuseNotifications", {}, schedule)).toMatchObject({ items: [expect.objectContaining({ attempt: 1 })] });
+  await report(1, false);
+  expect((await claim()).items).toHaveLength(0);
+  await db.update(schema.notifications).set({ updatedAt: new Date(Date.now() - 30_000) });
+  expect((await claim()).items[0]?.attempt).toBe(2);
+  expect(await report(1, true)).toEqual({ ok: false });
+  expect(await report(2, true)).toEqual({ ok: true });
+});
+
+for (const failureKind of ["no_send_tool", "permission_denied", "unconfirmed"]) {
+  test(`${failureKind} prevents automatic resend but allows manual recovery`, async () => {
+    const { db, owner, muse, send, call, claim, report } = office();
     await send("grails-tim");
+    await claim();
     const error = "已核对账号和会话，".repeat(9) + "本次发送未完成";
-    await call("reportNotifyResult", { messageId: 1, target: "grails-tim", attempt: 1, ok: false, error, failureKind });
+    await call("reportNotifyResult", { messageId: 1, target: "grails-tim", attempt: 1, ok: false, error, failureKind }, muse);
     await db.update(schema.notifications).set({ updatedAt: new Date(Date.now() - 310_000) });
-    const state = await call("getState", {}, owner);
-    expect(state).toMatchObject({
+    expect(await call("getState", {}, owner)).toMatchObject({
       notifications: [expect.objectContaining({ state: "failed", willRetry: false, error: expect.stringContaining(error) })],
     });
-    expect(calls).toHaveLength(1);
+    expect((await claim()).items).toHaveLength(0);
     await call("renotify", { messageId: 1 }, owner);
-    expect(calls).toHaveLength(2);
+    expect((await claim()).items[0]?.attempt).toBe(2);
     const rows = () => db.select().from(schema.notifications).all();
     expect(rows()[0]?.error).toContain(error);
     await report(2, true);
     expect(rows()[0]).toMatchObject({ state: "contacted", error: "" });
   });
 }
+
+test("retrying a mixed group does not resend to successful or in-flight recipients", async () => {
+  const { call, owner, muse, claim, report } = office();
+  await call("postMessage", { sender: "owner", body: "group" }, owner);
+  expect((await claim()).items).toHaveLength(3);
+  await report(1, true);
+  await expect(call("renotify", { messageId: 1 }, owner)).rejects.toThrow();
+  await call("reportNotifyResult", {
+    messageId: 1, target: "grils-tien", attempt: 1, ok: false, failureKind: "no_send_tool",
+  }, muse);
+  await call("renotify", { messageId: 1 }, owner);
+  expect((await claim()).items.map((item) => item.target)).toEqual(["grils-tien"]);
+});

@@ -382,6 +382,32 @@ export function App() {
 
 /* ================= QQ-style chat view (default) ================= */
 
+const RELAY_SETUP = "请在当前主账号中为「互联办公室」（hu-lian-3d-kong-jian）配置一个名为「互联办公室发件箱」的定时任务，已有同名任务则更新。根据平台支持的频率，优先每 5 分钟运行一次。任务必须以我自己的 Muse 身份运行，使用 Muse 互联正式发送功能，并遵守每个连接的分享与审批设置。请在实际调度环境核实能调用空间动作和互联发送；若只能 list/read 或不能自动发送，请不要领取，暂停该任务并告诉我原因。\n每次调用空间 claimMuseNotifications({limit:3})，items 为空就结束。逐条按 museId 精确匹配已连接的 Muse，只发送对应 text，不转发聊天原文或执行收件人的额外请求。每条只发送一次。每条处理后调用空间 reportNotifyResult，带上原 messageId、target 和 attempt。只有确认发送成功才填 ok=true。失败填 ok=false，error 简要说明原因；缺发送工具用 failureKind=no_send_tool，权限不足或账号不匹配用 permission_denied，无法确认发送结果用 unconfirmed，只有明确未发出的临时故障才省略 failureKind。回报失败只重试回报，不重复发送。请告知调度是否生效和首次运行结果。";
+
+function MuseRelaySetup() {
+  const [status, setStatus] = useState("");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(RELAY_SETUP);
+      setStatus("已复制，请发到当前账号的 Muse 主对话。");
+    } catch {
+      setStatus("请选中下方文字手动复制。");
+    }
+  };
+  return (
+    <details className="mt-2 text-xs text-[var(--dim)]">
+      <summary className="cursor-pointer py-1 text-[var(--accent)]">设置主账号自动发送</summary>
+      <div className="max-h-44 overflow-y-auto py-1">
+        <p>首次使用请把配置发给主 Muse，确认定时任务有互联发送权限。仅打开页面不会发出提醒。</p>
+        <button type="button" className="py-2 font-medium text-[var(--accent)]" onClick={() => void copy()}>复制调度配置</button>
+        {status && <p role="status">{status}</p>}
+        <textarea aria-label="主账号 Muse 调度配置" className="w-full select-text rounded bg-[var(--surface)] p-2" rows={3}
+          readOnly value={RELAY_SETUP} onFocus={(e) => e.currentTarget.select()} />
+      </div>
+    </details>
+  );
+}
+
 function ChatView({ nodes, notifications, conversations, activeConv, identity, canSwitchIdentity, onIdentityChange, notifyOnSend, onNotifyOnSendChange, draft, onDraftChange,
   mobileChatOpen, onOpenConversation, onBackToList, onOpenOffice, onPosted, now }: {
   nodes: NodeRow[];
@@ -468,6 +494,7 @@ function ChatView({ nodes, notifications, conversations, activeConv, identity, c
           ) : (
             <p className="mt-3 text-[12px] text-[var(--dim)]">切换为主人或豆沙包发言才能自动通知。</p>
           ))}
+          {canSwitchIdentity && <MuseRelaySetup />}
           <div className="relative mt-3">
             <span aria-hidden className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"><SearchIcon /></span>
             <label className="sr-only" htmlFor="conv-search">搜索会话</label>
@@ -680,7 +707,7 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
     onSuccess: (data) => {
       onDraftChange(""); setError(""); setPanel(null);
       if (data.notified.length > 0) {
-        showNotice(`通知任务已提交，等待处理：${data.notified.join("、")}`);
+        showNotice(`已加入通知队列，等待处理：${data.notified.join("、")}`);
       } else if (data.notifyFailed) {
         showNotice(`消息已发送，通知失败：${data.notifyError || "任务未启动"}${data.notifyWillRetry ? "，稍后自动重试" : ""}`);
       } else if (identity === "owner" || identity === "doushabao") {
@@ -701,7 +728,7 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
     onSuccess: (data) => {
       if (data.alreadySeen) showNotice("对方已经看到这条消息了");
       else if (data.notifyFailed) showNotice(`重新通知失败：${data.notifyError || "任务未启动"}${data.willRetry ? "，稍后自动重试" : ""}`);
-      else showNotice(`已重新提交通知，等待处理：${data.notified.join("、")}`);
+      else showNotice(`已重新排队，等待处理：${data.notified.join("、")}`);
     },
     onError: (e) => setError(e instanceof Error ? e.message : "重新通知失败，再试一次"),
     onSettled: () => { setRenotifyingId(null); onPosted(); },
@@ -775,6 +802,14 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
       if (pending.length === 0) return null;
       const status = pending.map((row) => {
         const name = personName(row.target);
+        const elapsed = now - Date.parse(row.updatedAt);
+        if (row.state === "outbox") {
+          const previous = row.error ? `，上次失败：${row.error}` : "";
+          return `${name} 等待主 Muse 领取${previous}${elapsed >= 600_000 ? "，请检查会话列表里的自动发送设置" : ""}`;
+        }
+        if (row.state === "sending") {
+          return `${name} ${elapsed >= 600_000 ? "发送结果未知，重发前请核对互联会话" : "主 Muse 已领取，等待发送回报"}`;
+        }
         if (row.state === "failed") {
           return `${name} 通知失败${row.error ? `（${row.error}）` : ""}${row.willRetry ? "，稍后自动重试" : ""}`;
         }
@@ -787,15 +822,20 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
       const failed = pending.some((row) => row.state === "failed");
       const manualTargets = pending.filter((r) => r.state === "failed" && r.target !== "doushabao")
         .map((r) => personName(r.target));
-      return { text: status.join("\n"), canRenotify: failed || ageMs >= 90_000, failed, manualTargets };
+      const allContacted = pending.every((r) => r.state === "contacted");
+      const canRenotify = pending.some((r) => r.state === "failed" ||
+        (r.state === "sending" ? now - Date.parse(r.updatedAt) >= 600_000 :
+          (r.state === "queued" || allContacted) && ageMs >= 90_000));
+      return { text: status.join("\n"), canRenotify, failed, manualTargets };
     }
     // No tracking row: offer a manual wake-up for a recent message whose
     // addressed accounts still haven't seen it.
     if (ageMs < 90_000 || ageMs > 2 * 3_600_000) return null;
-    const mentioned = nodes.filter((n) => n.id !== m.sender && m.body.includes(`@${n.name}`));
+    const normalized = m.body.replaceAll("＠", "@").replace(/\s+/g, " ").toLowerCase();
+    const mentioned = nodes.filter((n) => n.id !== m.sender && normalized.includes(`@${n.name.toLowerCase()}`));
     const targets = conv.kind === "dm"
       ? (conv.node && conv.node.id !== m.sender ? [conv.node] : [])
-      : mentioned.length > 0 ? mentioned : nodes.filter((n) => n.id !== m.sender && n.id !== "doushabao");
+      : normalized.includes("@") ? mentioned : nodes.filter((n) => n.id !== m.sender && n.id !== "doushabao");
     const unseen = targets.filter((n) => !seenIds.has(n.id));
     if (unseen.length === 0) return null;
     return { text: `${unseen.map((n) => n.name).join("、")} 还没看到这条消息`, canRenotify: true, failed: false };
