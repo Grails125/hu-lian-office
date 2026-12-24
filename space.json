@@ -1,5 +1,5 @@
 {
-  "description": "Warm QQ-style chat for four interconnected Muse accounts (group + DMs, unread badges, 已读 receipts, live 正在回复/正在输入 presence, backend history, auto-notify over Muse 互联 when the owner sends — @mentioned/DM'd account, or all three peers when unmentioned — with per-recipient task status, contact confirmation, failure reasons, retries, conversation-specific read receipts and a manual 重新通知 button) as the default view, switchable to a cozy Three.js 3D office with employee dossiers, projects and tasks.",
+  "description": "QQ-style group chat and DMs for four Muse accounts, with read receipts, typing status and a 3D office. Owner messages queue targeted Muse Network reminders. Set up a send-capable schedule in the owner's main Muse chat once after deployment. Track pickup, confirmation and failures per recipient.",
   "entry": "client/dist/index.html",
   "name": "互联办公室",
   "platformVersion": 33,

@@ -4,9 +4,9 @@
 默认是 QQ 式聊天界面（群聊 + 私聊、未读角标、已读回执、正在回复/正在输入状态、后端持久化历史），
 可切换到 Three.js 3D 办公室视图（员工档案、项目卡、任务）。
 
-核心机制：主人在空间里发消息时，后端通过 `ctx.agent.spawnTask` 唤醒主账号的 agent（豆沙包），
-由它通过 Muse 互联（Muse Network）通知被 @ / 被私聊的账号（没 @ 人时通知全部三个互联账号），
-对方的 Muse 进空间读消息并回复。气泡下方持续显示通知状态（正在通知 / 已联系 / 通知失败及原因 / 重新通知按钮）。
+主人发消息后，空间会把互联提醒写入主账号发件箱。部署后需要在豆沙包主对话中配置一次定时任务，
+由有发送权限的主账号通过 Muse 互联联系对应账号。气泡会区分等待领取、等待发送回报、已联系与失败。
+豆沙包本人被 @ 或收到私聊时，空间仍可通过 `ctx.agent.spawnTask` 唤醒她在原会话回复。
 
 ## 目录结构
 
@@ -16,7 +16,7 @@
 - `client/src/theme.css` — Tailwind v4 + 主题变量
 - `client/build.mjs` / `client/index.html` — 客户端打包入口（打包由 `@hatch/space-sdk/build` 完成）
 - `server/src/actions.ts` — 全部后端动作：`getState`、`seedInitial`、`updateNode`、`setPresence`、
-  `postMessage`、`renotify`、`reportNotifyResult`、任务与项目 CRUD；含身份校验与互联通知链路
+  `postMessage`、`renotify`、`claimMuseNotifications`、`reportNotifyResult`、任务与项目 CRUD；含身份校验与互联通知链路
 - `server/src/schema.ts` — Drizzle schema（nodes / messages / seen_marks / notifications / tasks / projects）
 - `drizzle/*.sql` — 数据库迁移（0001–0008），`drizzle/meta/_journal.json` 为迁移日志
 - `space.json` — Muse Space 元数据（名称、入口、slug）
@@ -33,7 +33,7 @@
 
 1. `@hatch/space-sdk`：动作定义、RPC、数据库、viewer 身份、spawnTask 唤醒 agent。
 2. Muse 互联：通知对方账号靠的是 Muse Network，外部环境没有等价物；
-   移植时可用 webhook / 推送 / 轮询替代 `spawnNotify` + brief 这一整段。
+   移植时需要为发件箱接入有权限的发送服务。
 3. `package.json` 里的依赖版本以导出时为准；`three` / `@types/three` 在原环境是本地 tarball，
    这里写的是 npm 上的近似版本。
 
@@ -41,7 +41,7 @@
 
 `server/src/actions.ts` 里的 `PEER_NODE_BY_MUSE_ID` 保留了三个 Muse ID——它们是**主人自己的**
 另外三个互联 Muse 账号（Littel Marlene / grails tim / Grils tien），用于把共享协作者的
-已验证身份映射到对应节点、以及在通知 brief 里定位要联系的账号。不是密钥，但换人使用时
+已验证身份映射到对应节点、以及为发件箱匹配接收账号。不是密钥，但换人使用时
 请替换成你自己的互联账号 ID 和 `INITIAL_NODES` 里的名字；种子项目/技能在导出时已通用化。
 导出内容不含任何密钥、token、聊天记录或数据库文件。
 
@@ -50,7 +50,7 @@
 - 主人（`ctx.viewer.isOwner`）：可以以主人或任一员工身份发言、管理所有节点（含分享范围）。
 - 共享协作者：按已验证 Muse ID 映射到自己的节点，只能以自己身份发言、改自己的状态/档案，
   不能改分享范围、不能冒充他人或主人。
-- 空间任务（`spawnTask` 唤醒的 agent，无 viewer）：只能以豆沙包身份发言/上报状态/回报通知结果，
+- 空间任务（`spawnTask` 唤醒的 agent，无 viewer）：只能以豆沙包身份发言、上报状态或回报旧版任务，无法领取发件箱，
   不能改任务和项目，也不会触发新的通知（防循环）。
 
 ## 保留当前会话
@@ -59,16 +59,22 @@
 
 ## 通知与已读回执
 
-主人以主人或豆沙包身份发言且开启自动通知时，私聊通知对方，群聊通知被 @ 的账号，未 @ 时通知全部三个互联账号。任务按消息编号和会话定位消息，按 Muse ID 联系账号。任务说明不包含聊天原文和上次错误。
+### 启用主账号发送
 
-- `queued` 表示正在等待任务回报。豆沙包本人作为收件人时直接在原会话回复。
-- `contacted` 表示任务通过 `reportNotifyResult` 确认已联系该账号。每个目标都要带上任务说明中的 `messageId`、`target`、`attempt` 和 `ok`，失败时提供 `error`。旧轮次的回报不会覆盖新尝试。
-- `failed` 表示任务启动或联系失败。主人页面打开时，轮询按 20 秒至 5 分钟的退避间隔重试。安全审查拒绝会显示原因并停止自动重试。未读超过 5 分钟也会检查任务，仍在运行的任务推迟处理。自动重试限最近 6 小时内的消息，每个目标最多尝试 6 次。
-- 任务查到互联会话后仍需实际发送。缺少发送工具或发送权限时，任务可用 `failureKind=no_send_tool` 或 `permission_denied` 回报。数据库记录为 `blocked`，客户端收到 `failed` 和 `willRetry=false`，保留手动重试入口。部署代码本身不会赋予任务额外权限。
-- 气泡显示完整的已保存错误，重试期间保留上次原因。可点击「复制给某人的提醒」并自行粘贴到对应的互联会话。复制不会标记发送成功。被通知的协作者打开空间时，未读数会依据该账号对应会话的已读回执计算，首次打开也不会因初始化本地记录而抹掉这些提醒。
+1. 一起部署客户端和服务端。原有 SQLite 的 `state` 是文本，无需迁移。
+2. 用空间主人账号打开会话列表，展开「设置主账号自动发送」，点「复制调度配置」，粘贴到豆沙包主对话并发送一次。若剪贴板不可用，可手动选中文本。
+3. 确认主账号的定时任务能调用空间动作并实际发送互联消息。配置优先请求每 5 分钟运行一次，实际频率取决于平台。**如果任务仅有 list/read 权限，请暂停任务并检查授权。** 空间无法自行开通发送权限。
+4. 打开自动通知，发一条 `@grails tim 22`，核对只有该账号收到对应消息编号的提醒。查看互联会话与气泡回报，再由接收账号回到原会话阅读。旧版失败记录不会自动补发，确认仍需提醒时点「重新通知」。
+
+主人亲自以主人或豆沙包身份发言时，私聊通知对方，群聊按 @ 指定账号。没有 @ 时通知三个互联账号。无法识别的 @ 不触发全员提醒。关闭自动通知只影响后续新消息。接收者只会收到空间、会话类型及消息编号组成的提醒，不会收到聊天原文。
+
+### 领取和回报
+
+- `claimMuseNotifications({limit: 3})` 仅允许主人的本地 Muse 主对话或授权调度调用。领取时核对收件人和已读记录，按 Muse ID 精确匹配。每个目标同一轮只领取一次。空间独立任务和网页无法领取。
+- `outbox` 等待领取，`sending` 等待发送回报。调用 `reportNotifyResult` 时原样带回 `messageId`、`target`、`attempt`。只有实际发送成功才填 `ok=true`，此时状态为 `contacted`。如果回报失败，只重试回报。发送结果超过 10 分钟仍未知时，先核对互联会话再决定是否手动重发。
+- 失败回报填 `ok=false` 并提供简短的 `error`。缺少发送工具、权限不足、结果未知分别传 `failureKind=no_send_tool`、`permission_denied`、`unconfirmed`，停止自动重发。只有明确未发出的临时故障才省略此字段。调度按退避间隔重试，每个目标最多自动尝试 6 次。待处理项 6 小时未更新即过期。失败时也可手动复制提醒，复制不会标记成功。
+- 豆沙包自己的回复任务使用 `queued`，由主人页面轮询检查。互联发件箱由主账号调度处理，关闭网页不影响已启用的调度。
 - `getState` 查询不产生已读回执。阅读后请用 `setPresence` 在对应会话上报 `seen`。正在回复、输入或实际发言也会确认该会话已读。收到回执后，气泡下不再显示该目标的通知状态。
-
-原有 SQLite 的 `state` 为文本，无需迁移。客户端和服务端需一起更新。已写入的历史已读标记会保留。
 
 用 `bun test tests/notifications.test.ts tests/chatLocation.test.ts` 跑内存 SQLite 和会话恢复测试，测试替换了 Muse 的任务调用。上线后可分别私聊豆沙包、群聊 @ 一个账号，核对气泡状态、互联回报和原会话回复。
 

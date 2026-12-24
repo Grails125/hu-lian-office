@@ -34,12 +34,12 @@ export const messages = sqliteTable("messages", {
   body: text("body").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
 });
-/** queued = waiting for the task's report, contacted = peer notified,
- * blocked = task lacks a send tool or permission, failed = other failure. Read receipts live in seen_marks. */
+/** Peer reminders move from outbox or retry to sending, then contacted,
+ * blocked or failed. queued is reserved for local replies and legacy tasks. */
 export const notifications = sqliteTable("notifications", {
   messageId: integer("message_id").notNull(),
   target: text("target").notNull(),
-  state: text("state", { enum: ["queued", "contacted", "failed", "blocked"] }).notNull().default("queued"),
+  state: text("state", { enum: ["queued", "contacted", "failed", "blocked", "outbox", "sending", "retry"] }).notNull().default("queued"),
   attempts: integer("attempts").notNull().default(1),
   taskId: text("task_id").notNull().default(""),
   error: text("error").notNull().default(""),
