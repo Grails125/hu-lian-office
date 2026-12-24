@@ -1,0 +1,1 @@
+ALTER TABLE notifications ADD COLUMN error TEXT NOT NULL DEFAULT '';

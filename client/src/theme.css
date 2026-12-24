@@ -1,0 +1,40 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+@theme {
+  --text-xs: 12px; --text-xs--line-height: 16px;
+  --text-sm: 14px; --text-sm--line-height: 20px;
+  --text-base: 16px; --text-base--line-height: 24px;
+  --text-lg: 18px; --text-lg--line-height: 28px;
+  --text-xl: 20px; --text-xl--line-height: 28px;
+  --text-2xl: 24px; --text-2xl--line-height: 32px;
+  --text-3xl: 30px; --text-3xl--line-height: 36px;
+}
+:root {
+  color-scheme: dark;
+  --bg: #211510; --surface: #2c1d15; --surface-2: #3a281c;
+  --text: #f7ead9; --dim: #c9ab8f; --border: #4f3626;
+  --accent: #f0a35e; --accent-2: #c94f42; --on-accent: #33190c; --radius: 20px;
+  --space-surface: var(--surface); --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim); --space-border: var(--border); --space-accent: var(--accent);
+}
+html, body { overscroll-behavior: none; }
+body { background: var(--bg); color: var(--text); font-family: "PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,sans-serif; }
+/* The SDK root already reserves the shell header (top) and tab-bar/safe-area
+   (bottom) as padding, so the app must fill only the remaining visible
+   height — a plain 100dvh makes the whole page scrollable and drags the
+   bottom composer along with it. */
+.app-viewport {
+  height: 100vh;
+  height: calc(100dvh - var(--header-height, 0px) - max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)));
+}
+@layer base { button,[role="button"],select,summary,input:not([type="checkbox"],[type="radio"]) { min-height: 2.25rem; } }
+/* Hide the browser-default textarea scrollbar (arrows/track on the right);
+   content still scrolls internally once it passes the max height. */
+.no-scrollbar { scrollbar-width: none; -ms-overflow-style: none; }
+.no-scrollbar::-webkit-scrollbar { display: none; width: 0; height: 0; }
+/* QQ-style "正在输入" bouncing dots in the typing bubble / subtitle. */
+@keyframes typing-bounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.45; } 30% { transform: translateY(-4px); opacity: 1; } }
+.typing-dot { display: inline-block; width: 7px; height: 7px; border-radius: 9999px; background: currentColor; animation: typing-bounce 1.2s ease-in-out infinite; }
+.typing-dot:nth-child(2) { animation-delay: 0.15s; }
+.typing-dot:nth-child(3) { animation-delay: 0.3s; }
+@media (prefers-reduced-motion: reduce) { .typing-dot { animation: none; opacity: 0.8; } }
