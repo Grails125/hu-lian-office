@@ -86,10 +86,11 @@ function notifyTaskMessage(args: NotifyRequest): string {
   ];
   if (peers.length) {
     lines.push(
-      "通过 Muse 互联分别联系以下已连接账号，按 Muse ID 核对身份。",
+      "先核对以下目标的 Muse ID，再用本次任务可用且获准的 Muse 互联发送工具，向每个未读目标的对应会话实际发送下面的提醒。查询、核对身份或生成草稿都不代表已发送。",
       ...peers.map((id) => `- ${NODE_NAME[id]}，target=${id}，Muse ID=${MUSE_ID_BY_NODE[id]}`),
-      `请对方进入互联办公室（hu-lian-3d-kong-jian）查看${conversation}的消息 #${messageId}，阅读后用 setPresence 在该会话标记 seen，并在原会话回复。无需转发聊天原文。`,
-      `每个目标发送后立即调用空间 reportNotifyResult，messageId=${messageId}，attempt=${attempt}，target 用该行的节点 id。发送成功填 ok=true，无法联系填 ok=false 并在 error 写明原因。失败信息仅通过此动作回报。`,
+      `提醒内容：请进入互联办公室（hu-lian-3d-kong-jian）查看${conversation}的消息 #${messageId}，阅读后用 setPresence 在该会话标记 seen，并在原会话回复。`,
+      `每个目标分别调用空间 reportNotifyResult，messageId=${messageId}，attempt=${attempt}，target 用该行的节点 id。仅在发送工具确认已发送时填 ok=true。`,
+      "无法发送时也要回报 ok=false。若本次会话没有互联发送工具，填 failureKind=no_send_tool；若明确被拒绝发送，填 failureKind=permission_denied；其他故障省略 failureKind。error 开头直接写失败原因和可行的下一步，300 字以内，不写聊天原文、凭据或身份核对过程。",
     );
   }
   if (args.targets.includes("doushabao")) {
@@ -148,7 +149,8 @@ async function spawnNotify(ctx: Ctx, args: NotifyRequest) {
   const n = schema.notifications;
   const targets: string[] = [];
   for (const target of args.targets) {
-    const pending = { state: "queued" as const, attempts: args.attempt, taskId: "", error: "", updatedAt: new Date() };
+    // Keep the previous failure visible until the new task actually reports.
+    const pending = { state: "queued" as const, attempts: args.attempt, taskId: "", updatedAt: new Date() };
     const [claimed] = await db.insert(n).values({ messageId: args.messageId, target, ...pending })
       .onConflictDoUpdate({
         target: [n.messageId, n.target], set: pending,
@@ -172,12 +174,17 @@ async function spawnNotify(ctx: Ctx, args: NotifyRequest) {
   if (!taskId && !error) error = "通知任务未返回任务编号";
   for (const target of targets) {
     await db.update(n).set({
-      state: error ? "failed" : "queued", taskId, error: error.slice(0, 300), updatedAt: new Date(),
+      state: error ? "failed" : "queued", taskId, ...(error ? { error: error.slice(0, 300) } : {}), updatedAt: new Date(),
     }).where(and(eq(n.messageId, args.messageId), eq(n.target, target),
       eq(n.attempts, args.attempt), eq(n.state, "queued")));
   }
   return { ok: !error, targets, error, willRetry: !!error && canRetry(args.attempt, error) };
 }
+
+const sendBlockers = {
+  no_send_tool: "任务会话没有互联发送工具",
+  permission_denied: "任务会话没有互联发送权限",
+} as const;
 
 function canRetry(attempts: number, error: string) {
   return attempts < MAX_NOTIFY_ATTEMPTS && !/safety review/i.test(error);
@@ -202,7 +209,7 @@ async function retryStaleNotifications(
   // An active task for one peer must not suppress another peer's retry.
   const batches = new Map<string, typeof rows>();
   for (const row of rows) {
-    if (!canRetry(row.attempts, row.error)) continue;
+    if (row.state === "blocked" || !canRetry(row.attempts, row.state === "failed" ? row.error : "")) continue;
     const msg = messages.find((m) => m.id === row.messageId);
     if (!msg || now - msg.createdAt.getTime() > NOTIFY_RETRY_WINDOW_MS) continue;
     const convKey = convKeyOf(row.target, msg.channel, msg.recipient);
@@ -285,7 +292,7 @@ export const Actions = {
           // the UI shows 正在自动重试 for it instead of a final 没发出去.
           const willRetry = n.state === "failed" && canRetry(n.attempts, n.error)
             && !!msg && Date.now() - msg.createdAt.getTime() < NOTIFY_RETRY_WINDOW_MS;
-          return { messageId: n.messageId, target: n.target, state: n.state, attempts: n.attempts, error: n.error, willRetry, updatedAt: n.updatedAt.toISOString() };
+          return { messageId: n.messageId, target: n.target, state: n.state === "blocked" ? "failed" as const : n.state, attempts: n.attempts, error: n.error, willRetry, updatedAt: n.updatedAt.toISOString() };
         }),
       };
     },
@@ -457,8 +464,8 @@ export const Actions = {
     },
   }),
   reportNotifyResult: defineAction({
-    description: "Called by the woken notify task （豆沙包） after it tries to reach one addressed account over Muse 互联: pass attempt from the task brief. ok=true records the account was contacted (still waiting for them to read/reply), ok=false records the contact failure with its reason so the message bubble shows it and auto-retry/manual 重新通知 can follow up. This replaces posting failure notices into the chat.",
-    request: z.object({ messageId: z.number().int(), attempt: z.number().int().positive().default(1), target: z.string().trim().min(1).max(40), ok: z.boolean(), error: z.string().trim().max(300).default("") }),
+    description: "Report a Muse notification attempt for one target. Set ok=true only on confirmed send. For a missing send tool or denied send permission, set ok=false and failureKind to no_send_tool or permission_denied to stop automatic retries. For transient failures omit failureKind. Start error with the cause.",
+    request: z.object({ messageId: z.number().int(), attempt: z.number().int().positive().default(1), target: z.string().trim().min(1).max(40), ok: z.boolean(), failureKind: z.enum(["no_send_tool", "permission_denied"]).optional(), error: z.string().trim().max(300).default("") }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const actor = resolveActor(ctx);
@@ -471,8 +478,12 @@ export const Actions = {
       if (!row) throw new Error("这条消息没有对应的通知记录");
       if (Date.now() - row.updatedAt.getTime() > NOTIFY_RETRY_WINDOW_MS) throw new Error("这条消息的通知已经过期");
       if (row.attempts !== args.attempt || row.state !== "queued") return { ok: false };
-      const state = args.ok ? "contacted" as const : "failed" as const;
-      const error = args.ok ? "" : (args.error || "没能通过互联联系上对方");
+      if (args.ok && args.failureKind) throw new Error("发送受阻时不能报告成功");
+      const blocker = args.failureKind && sendBlockers[args.failureKind];
+      const state = args.ok ? "contacted" as const : blocker ? "blocked" as const : "failed" as const;
+      const error = args.ok ? "" : blocker
+        ? [blocker, args.error].filter(Boolean).join("。")
+        : (args.error || "没能通过互联联系上对方");
       const [updated] = await db.update(n)
         .set({ state, error, updatedAt: new Date() })
         .where(and(eq(n.messageId, args.messageId), eq(n.target, args.target),
