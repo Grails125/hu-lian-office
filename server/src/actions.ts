@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, lt } from "drizzle-orm";
 import * as schema from "./schema";
 
 const statusEnum = z.enum(["online", "busy", "idle", "offline"]);
@@ -8,7 +8,7 @@ const nodeOut = z.object({ id: z.string(), name: z.string(), tagline: z.string()
 const messageOut = z.object({ id: z.number(), sender: z.string(), channel: z.enum(["group", "dm"]), recipient: z.string(), body: z.string(), createdAt: z.string() });
 const taskOut = z.object({ id: z.number(), title: z.string(), assignee: z.string(), done: z.boolean(), createdAt: z.string() });
 const projectOut = z.object({ id: z.number(), name: z.string(), percent: z.number(), statusWord: z.string(), ownerId: z.string(), note: z.string(), updatedAt: z.string() });
-const notificationOut = z.object({ messageId: z.number(), target: z.string(), state: z.enum(["queued", "failed"]), attempts: z.number(), error: z.string(), willRetry: z.boolean(), updatedAt: z.string() });
+const notificationOut = z.object({ messageId: z.number(), target: z.string(), state: z.enum(["queued", "contacted", "failed"]), attempts: z.number(), error: z.string(), willRetry: z.boolean(), updatedAt: z.string() });
 
 const PROFILE: Record<string, { role: string; skills: string[] }> = {
   doushabao: { role: "主理人 · 全栈", skills: ["任务调度", "面板开发", "资料整理"] },
@@ -63,58 +63,37 @@ function notifyTargets(sender: string, channel: "group" | "dm", recipient: strin
     : INITIAL_NODES.map((n) => n.id).filter((id) => id !== sender && id !== "doushabao");
 }
 
-function notifyTaskMessage(args: { messageId: number; sender: string; channel: "group" | "dm"; recipient: string; body: string; targets: string[]; attempt?: number; previousError?: string; includeIds?: boolean }): string {
-  const where = args.channel === "group"
-    ? "办公室群聊"
-    : `与 ${NODE_NAME[args.recipient] ?? args.recipient} 的私聊`;
-  const senderName = args.sender === "owner" ? "主人" : (NODE_NAME[args.sender] ?? args.sender);
+type NotifyRequest = {
+  messageId: number;
+  sender: string;
+  channel: "group" | "dm";
+  recipient: string;
+  targets: string[];
+  attempt: number;
+};
+
+function notifyTaskMessage(args: NotifyRequest): string {
+  const { messageId, channel, recipient, attempt } = args;
+  const sender = args.sender === "owner" ? "主人" : NODE_NAME[args.sender];
+  const conversation = channel === "group" ? "群聊" : `私聊 recipient=${recipient}`;
   const peers = args.targets.filter((id) => id !== "doushabao");
-  const includeIds = args.includeIds !== false;
-  // Plain, transparent wording on purpose: an earlier brief (urgency
-  // pressure, "不要在主聊天里汇报", permission claims) was rejected by
-  // spawnTask's safety review, so wake-ups never started. State the
-  // legitimate context up front instead: this is the owner's own shared
-  // office for their four interconnected accounts, and the owner turned on
-  // exactly this notification. But the brief must still let a fresh task
-  // actually reach the peers: the ID-less rewrite passed review yet the
-  // agent reported within a minute that it could not contact Littel
-  // Marlene by display name alone (2026-12-24 20:11/20:12 HKT), while the
-  // older brief carrying each peer's Muse ID got through (19:27 same day).
-  // So name each peer with their Muse ID — they are the owner's own other
-  // accounts, already connected over Muse 互联 and shared into this space.
-  // spawnNotify falls back to an ID-less variant if review rejects this one.
-  const peerLines = peers.map((id) => {
-    const name = NODE_NAME[id] ?? id;
-    const museId = MUSE_ID_BY_NODE[id];
-    return includeIds && museId ? `- ${name}（Muse ID: ${museId}）` : `- ${name}`;
-  });
+  // Keep the task scoped to one message. Neither chat text nor an earlier
+  // agent's error belongs in the task instructions.
   const lines = [
-    `互联办公室有新消息需要转告。互联办公室（slug: hu-lian-3d-kong-jian）是主人和主人自己的四个互联 Muse 账号共用的聊天空间，主人设置了发消息时自动通知被提到的账号。下面要联系的都是主人自己的其他账号，已经和你通过 Muse 互联连接、也分享进了这个空间。`,
-    `${senderName}刚在${where}发了消息（消息 id ${args.messageId}）：「${args.body}」`,
+    `互联办公室（slug=hu-lian-3d-kong-jian）的消息通知，第 ${attempt} 次。主人已开启此通知。`,
+    `调用空间 getState 查找 ${sender} 在${conversation}的消息 id=${messageId}。会话键为 ${channel === "group" ? "group" : recipient}。`,
+    "按下面的目标分别处理。若目标在该会话的 seenMarks 时间不早于这条消息的 createdAt，跳过该目标。",
   ];
-  if ((args.attempt ?? 1) > 1) {
-    lines.push(`这是第 ${args.attempt} 次尝试通知${args.previousError ? `，上次失败原因：${args.previousError}` : ""}。这次请换个方式再试，例如直接用下面给的 Muse ID 联系对方。`);
-  }
-  lines.push(
-    "",
-    "请按下面步骤处理：",
-    "1. 先调用该空间的 getState 看一下：如果下面某个账号已经读过这条消息（seenMarks 里对应会话的时间不早于消息时间）或已经回复，就不用再通知他了。同一会话里如果还有更新的未读消息，把最新内容一并转告即可。",
-  );
-  if (peers.length > 0) {
+  if (peers.length) {
     lines.push(
-      "2. 通过 Muse 互联逐个联系这些账号的 Muse：",
-      ...peerLines,
-      `转告他们：${senderName}在互联办公室${args.channel === "group" ? "群聊" : "私聊"}里发了消息，原文是「${args.body}」，请他们进互联办公室查看并回复，回复前可以用 setPresence 同步 seen、thinking、typing 状态。`,
-      includeIds
-        ? "联系时优先用上面给的 Muse ID 定位对方（这是主人自己的账号）；按名字找不到就用 ID，用 ID 找不到就按名字在互联连接列表里找。不要因为一次没找到就放弃：先确认连接列表里有这个账号，再发送。消息发出去就算通知成功，不需要等对方回复。"
-        : "联系时在互联连接列表里按上面的名字找对方。不要因为一次没找到就放弃：先确认连接列表里有这个账号，再发送。消息发出去就算通知成功，不需要等对方回复。",
-      `3. 每个账号联系完（无论成功还是失败）都调用该空间的 reportNotifyResult 回报结果：messageId=${args.messageId}，target 填该账号的节点 id（${peers.join(" / ")}），ok 填是否联系上，失败时在 error 里写清原因。不要在办公室聊天里发「没能联系上」之类的失败说明，尤其不要把私聊内容发到群聊里；失败状态会通过 reportNotifyResult 显示在消息气泡下，主人能看到并可点重新通知。`,
+      "通过 Muse 互联分别联系以下已连接账号，按 Muse ID 核对身份。",
+      ...peers.map((id) => `- ${NODE_NAME[id]}，target=${id}，Muse ID=${MUSE_ID_BY_NODE[id]}`),
+      `请对方进入互联办公室（hu-lian-3d-kong-jian）查看${conversation}的消息 #${messageId}，阅读后用 setPresence 在该会话标记 seen，并在原会话回复。无需转发聊天原文。`,
+      `每个目标发送后立即调用空间 reportNotifyResult，messageId=${messageId}，attempt=${attempt}，target 用该行的节点 id。发送成功填 ok=true，无法联系填 ok=false 并在 error 写明原因。失败信息仅通过此动作回报。`,
     );
   }
   if (args.targets.includes("doushabao")) {
-    lines.push(
-      `${peers.length > 0 ? "4" : "2"}. 这条消息也提到了你（豆沙包）：请在互联办公室里以你自己的身份回复（setPresence 的 channel=${args.channel}${args.channel === "dm" ? `，recipient=${args.recipient}` : ""}），回复发在办公室里即可。`,
-    );
+    lines.push(`豆沙包也是收件人，请直接调用空间 postMessage 以 sender=doushabao 在原会话回复，channel=${channel}，recipient="${recipient}"，notify=false。`);
   }
   return lines.join("\n");
 }
@@ -162,67 +141,46 @@ const NOTIFY_RETRY_WINDOW_MS = 6 * 3_600_000;
 function failedRetryDelayMs(attempts: number): number {
   return Math.min(20_000 * 2 ** Math.max(attempts - 1, 0), 5 * 60_000);
 }
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => { try { setTimeout(resolve, ms); } catch { resolve(); } });
-}
+/** Reserve each target before spawning. A fast report can arrive while
+ * spawnTask is still resolving. Only the same pending attempt may be finalized. */
+async function spawnNotify(ctx: Ctx, args: NotifyRequest) {
+  const db = ctx.db<typeof schema>();
+  const n = schema.notifications;
+  const targets: string[] = [];
+  for (const target of args.targets) {
+    const pending = { state: "queued" as const, attempts: args.attempt, taskId: "", error: "", updatedAt: new Date() };
+    const [claimed] = await db.insert(n).values({ messageId: args.messageId, target, ...pending })
+      .onConflictDoUpdate({
+        target: [n.messageId, n.target], set: pending,
+        setWhere: lt(n.attempts, args.attempt),
+      }).returning({ target: n.target });
+    if (claimed) targets.push(target);
+  }
+  if (!targets.length) return { ok: false, targets, error: "该通知已由其他请求处理", willRetry: false };
 
-/**
- * Wake the addressed accounts: spawn the owner's agent （豆沙包） to notify
- * them over Muse 互联 (and reply herself when she is a target), then record
- * one notifications row per target so the UI can show 已通知/等待回复，
- * failures stay visible, and stale wake-ups can be retried.
- *
- * A spawn can be rejected transiently (2026-12-24 19:40: the @grails tim
- * wake-up failed outright while the same path had worked minutes earlier,
- * and the reason was discarded). So retry the spawn itself a few times
- * in-request before recording a failure, and keep the last failure reason
- * on the row instead of swallowing it.
- */
-async function spawnNotify(ctx: Ctx, args: { messageId: number; sender: string; channel: "group" | "dm"; recipient: string; body: string; targets: string[]; attempt: number; previousError?: string }): Promise<{ ok: boolean; taskId: string; error: string; willRetry: boolean }> {
-  let ok = false;
   let taskId = "";
   let error = "";
-  // First choice: brief carrying each peer's Muse ID, which is what let the
-  // woken agent actually reach them. If safety review rejects that variant,
-  // fall back once to the ID-less brief (known to pass review) rather than
-  // giving up — the agent may still find the peer by name, and if it cannot
-  // it reports back via reportNotifyResult so the failure stays visible.
-  const variants = [true, false];
-  outer: for (const includeIds of variants) {
-    const message = notifyTaskMessage({ ...args, includeIds });
-    for (const delayMs of [0, 1500, 4000]) {
-      if (delayMs > 0) await sleep(delayMs);
-      try {
-        const res = await ctx.agent.spawnTask(
-          message,
-          { dedupeKey: `office-notify-${args.messageId}-a${args.attempt}${includeIds ? "" : "-noid"}` },
-        );
-        if (res.ok) { ok = true; taskId = res.taskId; error = ""; break outer; }
-        error = res.error || "spawnTask 返回失败（无原因）";
-      } catch (e) {
-        error = e instanceof Error ? e.message : String(e);
-      }
-      // A safety-review rejection is deterministic for the same brief:
-      // retrying it unchanged just fails again. Move to the next variant;
-      // only when every variant is rejected is the failure terminal, so the
-      // UI shows the honest failure with its reason and the manual
-      // 重新通知 button instead of 正在自动重试 forever.
-      if (/safety review/i.test(error)) break;
-    }
+  try {
+    const res = await ctx.agent.spawnTask(notifyTaskMessage({ ...args, targets }), {
+      dedupeKey: `office-notify-${args.messageId}-a${args.attempt}-${[...targets].sort().join("-")}`,
+    });
+    if (res.ok) taskId = res.taskId;
+    else error = res.error || "通知任务启动失败";
+  } catch (e) {
+    error = e instanceof Error ? e.message : String(e);
   }
-  const terminal = !ok && /safety review/i.test(error);
-  const recordedAttempts = terminal ? Math.max(args.attempt, MAX_NOTIFY_ATTEMPTS) : args.attempt;
-  const db = ctx.db<typeof schema>();
-  const now = new Date();
-  for (const target of args.targets) {
-    await db.insert(schema.notifications)
-      .values({ messageId: args.messageId, target, state: ok ? "queued" : "failed", attempts: recordedAttempts, taskId, error: error.slice(0, 300), updatedAt: now })
-      .onConflictDoUpdate({
-        target: [schema.notifications.messageId, schema.notifications.target],
-        set: { state: ok ? "queued" : "failed", attempts: recordedAttempts, taskId, error: error.slice(0, 300), updatedAt: now },
-      });
+  if (!taskId && !error) error = "通知任务未返回任务编号";
+  for (const target of targets) {
+    await db.update(n).set({
+      state: error ? "failed" : "queued", taskId, error: error.slice(0, 300), updatedAt: new Date(),
+    }).where(and(eq(n.messageId, args.messageId), eq(n.target, target),
+      eq(n.attempts, args.attempt), eq(n.state, "queued")));
   }
-  return { ok, taskId, error, willRetry: !ok && !terminal && recordedAttempts < MAX_NOTIFY_ATTEMPTS };
+  return { ok: !error, targets, error, willRetry: !!error && canRetry(args.attempt, error) };
+}
+
+function canRetry(attempts: number, error: string) {
+  return attempts < MAX_NOTIFY_ATTEMPTS && !/safety review/i.test(error);
 }
 /**
  * Self-healing wake-ups, driven by the owner's page polling getState: a
@@ -240,83 +198,72 @@ async function retryStaleNotifications(
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.notifications).orderBy(desc(schema.notifications.messageId)).limit(60);
   const now = Date.now();
-  const staleByMessage = new Map<number, typeof rows>();
+  // One message can have several independent tasks and attempt numbers.
+  // An active task for one peer must not suppress another peer's retry.
+  const batches = new Map<string, typeof rows>();
   for (const row of rows) {
-    if (row.attempts >= MAX_NOTIFY_ATTEMPTS) continue;
+    if (!canRetry(row.attempts, row.error)) continue;
     const msg = messages.find((m) => m.id === row.messageId);
     if (!msg || now - msg.createdAt.getTime() > NOTIFY_RETRY_WINDOW_MS) continue;
     const convKey = convKeyOf(row.target, msg.channel, msg.recipient);
     const mark = markRows.find((mk) => mk.nodeId === row.target && mk.convKey === convKey);
-    if (mark && mark.seenAt.getTime() >= msg.createdAt.getTime()) continue; // already seen
-    const age = now - row.updatedAt.getTime();
-    const due = row.state === "failed" ? age > failedRetryDelayMs(row.attempts) : age > 5 * 60_000;
-    if (!due) continue;
-    const list = staleByMessage.get(row.messageId) ?? [];
-    list.push(row);
-    staleByMessage.set(row.messageId, list);
+    if (mark && mark.seenAt.getTime() >= msg.createdAt.getTime()) continue;
+    const delay = row.state === "failed" ? failedRetryDelayMs(row.attempts) : 5 * 60_000;
+    if (now - row.updatedAt.getTime() < delay) continue;
+    const key = JSON.stringify([row.messageId, row.attempts, row.state, row.taskId]);
+    const batch = batches.get(key) ?? [];
+    batch.push(row);
+    batches.set(key, batch);
   }
-  for (const [messageId, stale] of staleByMessage) {
-    const msg = messages.find((m) => m.id === messageId);
+  for (const batch of batches.values()) {
+    const first = batch[0];
+    if (!first) continue;
+    const msg = messages.find((m) => m.id === first.messageId);
     if (!msg) continue;
-    // If the previous notify task is still queued/running, give it more
-    // time instead of spawning a duplicate; just push the next check out.
-    const taskId = stale.find((r) => r.taskId)?.taskId ?? "";
-    if (taskId && stale.every((r) => r.state === "queued")) {
+    if (first.state === "queued" && first.taskId) {
       try {
-        const status = await ctx.agent.status(taskId);
-        if (status.status === "queued" || status.status === "running") {
-          for (const row of stale) {
-            await db.update(schema.notifications).set({ updatedAt: new Date() })
-              .where(eq(schema.notifications.messageId, messageId));
+        const { status } = await ctx.agent.status(first.taskId);
+        if (status === "queued" || status === "running") {
+          const n = schema.notifications;
+          for (const row of batch) {
+            await db.update(n).set({ updatedAt: new Date() }).where(and(
+              eq(n.messageId, msg.id), eq(n.target, row.target), eq(n.taskId, first.taskId), eq(n.state, "queued"),
+            ));
           }
           continue;
         }
-      } catch { /* status unknown: fall through to retry */ }
+      } catch { /* status unknown after five minutes: retry */ }
     }
     await spawnNotify(ctx, {
-      messageId,
-      sender: msg.sender,
-      channel: msg.channel,
-      recipient: msg.recipient,
-      body: msg.body,
-      targets: stale.map((r) => r.target),
-      attempt: Math.max(...stale.map((r) => r.attempts)) + 1,
-      previousError: stale.find((r) => r.error)?.error ?? "",
+      messageId: msg.id, sender: msg.sender, channel: msg.channel, recipient: msg.recipient,
+      targets: batch.map((row) => row.target), attempt: first.attempts + 1,
     });
   }
 }
 
 export const Actions = {
   getState: defineAction({
-    description: "Returns digital employees (status, role, skills, activity, reply presence, last-seen), collaboration messages, tasks, projects, and Muse 互联 notification tracking; when a shared collaborator reads state, their account is automatically marked as having seen the messages （已读）.",
+    description: "Returns digital employees (status, role, skills, activity, reply presence, last-seen), collaboration messages, tasks, projects, and Muse 互联 notification tracking; reading state does not acknowledge messages. Use setPresence for the specific conversation or reply via postMessage.",
     request: z.object({}),
     response: z.object({ nodes: z.array(nodeOut), messages: z.array(messageOut), tasks: z.array(taskOut), projects: z.array(projectOut), notifications: z.array(notificationOut) }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const nodeRows = await db.select().from(schema.nodes).orderBy(asc(schema.nodes.sort));
-      // Seen marks: an account's Muse reading state via an action receives
-      // every message, so all conversations count as seen for that account
-      // (peer's own node; owner's Muse = 豆沙包）. A person browsing the page
-      // marks only the conversation they open (client reports via
-      // setPresence), so page polls don't fake read receipts.
+      // Polling and relay lookups return many conversations at once. Only
+      // setPresence and replies acknowledge a particular conversation.
       let ownerPolling = false;
       try {
         const actor = resolveActor(ctx);
         ownerPolling = actor.kind === "owner" && !actor.delegate;
-        const readerNodeId = actor.kind === "peer" ? actor.nodeId
-          : actor.kind === "spaceTask" || actor.delegate ? "doushabao" : null;
-        if (readerNodeId) {
-          const mine = nodeRows.find((n) => n.id === readerNodeId);
+        if (actor.kind === "peer") {
+          const mine = nodeRows.find((n) => n.id === actor.nodeId);
           const now = new Date();
           if (mine && (!mine.lastSeenAt || now.getTime() - mine.lastSeenAt.getTime() > 3000)) {
-            await db.update(schema.nodes).set({ lastSeenAt: now }).where(eq(schema.nodes.id, readerNodeId));
+            await db.update(schema.nodes).set({ lastSeenAt: now }).where(eq(schema.nodes.id, actor.nodeId));
             mine.lastSeenAt = now;
           }
-          if (actor.kind === "spaceTask" || (actor.kind === "owner" && actor.delegate) || (actor.kind === "peer" && actor.delegate)) {
-            await markSeen(ctx, readerNodeId, ["group", ...nodeRows.map((n) => n.id)], now);
-          }
         }
-      } catch { /* unidentified reader: plain read, no seen mark */ }
+      } catch { /* unidentified reader: plain read */ }
       const markRows = await db.select().from(schema.seenMarks);
       const msgRows = await db.select().from(schema.messages).orderBy(asc(schema.messages.id));
       // The owner's open page drives wake-up retries; agent/peer reads never
@@ -336,7 +283,7 @@ export const Actions = {
           const msg = msgRows.find((m) => m.id === n.messageId);
           // A failed wake-up that the poll-driven retry will still re-spawn:
           // the UI shows 正在自动重试 for it instead of a final 没发出去.
-          const willRetry = n.state === "failed" && n.attempts < MAX_NOTIFY_ATTEMPTS
+          const willRetry = n.state === "failed" && canRetry(n.attempts, n.error)
             && !!msg && Date.now() - msg.createdAt.getTime() < NOTIFY_RETRY_WINDOW_MS;
           return { messageId: n.messageId, target: n.target, state: n.state, attempts: n.attempts, error: n.error, willRetry, updatedAt: n.updatedAt.toISOString() };
         }),
@@ -425,7 +372,9 @@ export const Actions = {
       if ((args.presence === "thinking" || args.presence === "typing") && (current.status === "idle" || current.status === "offline")) patch.status = "busy";
       if (args.presence === "seen" && current.status === "offline") patch.status = "online";
       await db.update(schema.nodes).set(patch).where(eq(schema.nodes.id, nodeId));
-      await markSeen(ctx, nodeId, [convKeyOf(nodeId, args.channel, args.recipient)], now);
+      if (args.presence !== "clear") {
+        await markSeen(ctx, nodeId, [convKeyOf(nodeId, args.channel, args.recipient)], now);
+      }
       ctx.invalidateQueries();
       return { ok: true };
     },
@@ -465,8 +414,8 @@ export const Actions = {
       if (shouldNotify) {
         const targets = notifyTargets(args.sender, args.channel, args.recipient, args.body);
         if (targets.length > 0) {
-          const res = await spawnNotify(ctx, { messageId: row.id, sender: args.sender, channel: args.channel, recipient: args.recipient, body: args.body, targets, attempt: 1 });
-          if (res.ok) notified = targets.map((id) => NODE_NAME[id] ?? id);
+          const res = await spawnNotify(ctx, { messageId: row.id, sender: args.sender, channel: args.channel, recipient: args.recipient, targets, attempt: 1 });
+          if (res.ok) notified = res.targets.map((id) => NODE_NAME[id] ?? id);
           else { notifyFailed = true; notifyError = res.error; notifyWillRetry = res.willRetry; }
         }
       }
@@ -496,10 +445,10 @@ export const Actions = {
       });
       if (unseen.length === 0) return { notified: [], notifyFailed: false, notifyError: "", willRetry: false, alreadySeen: true };
       const attempt = (existing.length > 0 ? Math.max(...existing.map((n) => n.attempts)) : 0) + 1;
-      const res = await spawnNotify(ctx, { messageId: msg.id, sender: msg.sender, channel: msg.channel, recipient: msg.recipient, body: msg.body, targets: unseen, attempt, previousError: existing.find((n) => n.error)?.error ?? "" });
+      const res = await spawnNotify(ctx, { messageId: msg.id, sender: msg.sender, channel: msg.channel, recipient: msg.recipient, targets: unseen, attempt });
       ctx.invalidateQueries();
       return {
-        notified: res.ok ? unseen.map((id) => NODE_NAME[id] ?? id) : [],
+        notified: res.ok ? res.targets.map((id) => NODE_NAME[id] ?? id) : [],
         notifyFailed: !res.ok,
         notifyError: res.ok ? "" : res.error,
         willRetry: res.willRetry && Date.now() - msg.createdAt.getTime() < NOTIFY_RETRY_WINDOW_MS,
@@ -508,30 +457,28 @@ export const Actions = {
     },
   }),
   reportNotifyResult: defineAction({
-    description: "Called by the woken notify task （豆沙包） after it tries to reach one addressed account over Muse 互联: ok=true records the account was contacted (still waiting for them to read/reply), ok=false records the contact failure with its reason so the message bubble shows it and auto-retry/manual 重新通知 can follow up. This replaces posting failure notices into the chat.",
-    request: z.object({ messageId: z.number().int(), target: z.string().trim().min(1).max(40), ok: z.boolean(), error: z.string().trim().max(300).default("") }),
+    description: "Called by the woken notify task （豆沙包） after it tries to reach one addressed account over Muse 互联: pass attempt from the task brief. ok=true records the account was contacted (still waiting for them to read/reply), ok=false records the contact failure with its reason so the message bubble shows it and auto-retry/manual 重新通知 can follow up. This replaces posting failure notices into the chat.",
+    request: z.object({ messageId: z.number().int(), attempt: z.number().int().positive().default(1), target: z.string().trim().min(1).max(40), ok: z.boolean(), error: z.string().trim().max(300).default("") }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
       const actor = resolveActor(ctx);
       if (actor.kind === "peer") throw new Error("只有通知任务可以回报通知结果");
       if (!NODE_NAME[args.target] || args.target === "doushabao") throw new Error("未知的通知对象");
       const db = ctx.db<typeof schema>();
-      const [msg] = await db.select({ id: schema.messages.id, createdAt: schema.messages.createdAt }).from(schema.messages).where(eq(schema.messages.id, args.messageId)).limit(1);
-      if (!msg) throw new Error("找不到这条消息");
-      // Only a wake-up this space actually spawned can be reported on: the
-      // notifications row must already exist (spawnNotify created it) and the
-      // message must be inside the retry window. A caller cannot invent a
-      // notification result for an arbitrary message/target pair.
-      const existing = await db.select().from(schema.notifications)
-        .where(eq(schema.notifications.messageId, args.messageId));
-      if (!existing.some((n) => n.target === args.target)) throw new Error("这条消息没有对应的通知记录");
-      if (Date.now() - msg.createdAt.getTime() > NOTIFY_RETRY_WINDOW_MS) throw new Error("这条消息的通知已经过期");
-      const now = new Date();
-      const state = args.ok ? "queued" as const : "failed" as const;
+      const n = schema.notifications;
+      const [row] = await db.select().from(n)
+        .where(and(eq(n.messageId, args.messageId), eq(n.target, args.target))).limit(1);
+      if (!row) throw new Error("这条消息没有对应的通知记录");
+      if (Date.now() - row.updatedAt.getTime() > NOTIFY_RETRY_WINDOW_MS) throw new Error("这条消息的通知已经过期");
+      if (row.attempts !== args.attempt || row.state !== "queued") return { ok: false };
+      const state = args.ok ? "contacted" as const : "failed" as const;
       const error = args.ok ? "" : (args.error || "没能通过互联联系上对方");
-      await db.update(schema.notifications)
-        .set({ state, error, updatedAt: now })
-        .where(and(eq(schema.notifications.messageId, args.messageId), eq(schema.notifications.target, args.target)));
+      const [updated] = await db.update(n)
+        .set({ state, error, updatedAt: new Date() })
+        .where(and(eq(n.messageId, args.messageId), eq(n.target, args.target),
+          eq(n.attempts, args.attempt), eq(n.state, "queued")))
+        .returning({ target: n.target });
+      if (!updated) return { ok: false };
       ctx.invalidateQueries();
       return { ok: true };
     },

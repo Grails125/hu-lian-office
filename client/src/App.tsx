@@ -442,14 +442,16 @@ function ChatView({ nodes, notifications, conversations, activeConv, identity, c
           ) : (
             <p className="mt-3 text-[11px] text-[var(--dim)]">以本账号身份发言</p>
           )}
-          {canSwitchIdentity && (
+          {canSwitchIdentity && (identity === "owner" || identity === "doushabao" ? (
             <label className="mt-3 flex cursor-pointer items-center gap-2 text-[12px] text-[var(--dim)]">
               <input type="checkbox" checked={notifyOnSend} onChange={(e) => onNotifyOnSendChange(e.target.checked)}
                 aria-label="发消息时通过互联通知对方"
                 className="h-4 w-4 min-h-0 shrink-0 accent-amber-400" />
               <span>发消息时通过互联通知对方<span className="text-[11px]">（@谁通知谁，没@通知全部三个账号）</span></span>
             </label>
-          )}
+          ) : (
+            <p className="mt-3 text-[12px] text-[var(--dim)]">切换为主人或豆沙包发言才能自动通知。</p>
+          ))}
           <div className="relative mt-3">
             <span aria-hidden className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[var(--dim)]"><SearchIcon /></span>
             <label className="sr-only" htmlFor="conv-search">搜索会话</label>
@@ -578,11 +580,15 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
   // list, so landing must wait until it actually becomes visible — a
   // ResizeObserver catches the hidden→shown transition (clientHeight 0 → >0)
   // as well as the plain first mount / conversation switch.
+  const [chatVisible, setChatVisible] = useState(false);
   const landedKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return undefined;
+    const updateVisibility = () => setChatVisible(!document.hidden && el.clientHeight > 0);
+    document.addEventListener("visibilitychange", updateVisibility);
     const landAtNewest = () => {
+      updateVisibility();
       if (landedKeyRef.current === conv.key || el.clientHeight === 0) return;
       el.scrollTop = el.scrollHeight;
       nearBottomRef.current = true;
@@ -598,7 +604,10 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
       if (landedKeyRef.current === conv.key && nearBottomRef.current) el.scrollTop = el.scrollHeight;
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      document.removeEventListener("visibilitychange", updateVisibility);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conv.key]);
   // New arrivals: follow if already near the bottom (or it's my own message), else offer a jump pill.
@@ -627,11 +636,11 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
     onSuccess: (data) => {
       onDraftChange(""); setError(""); setPanel(null);
       if (data.notified.length > 0) {
-        showNotice(`已安排豆沙包通过互联通知 ${data.notified.join("、")}，等他们进办公室回复`);
+        showNotice(`通知任务已提交，等待处理：${data.notified.join("、")}`);
       } else if (data.notifyFailed) {
-        showNotice(data.notifyWillRetry
-          ? "消息已发送，互联通知暂时没发出去，正在自动重试，对方可能晚点才看到"
-          : "消息已发送，但互联通知没发出去，可点气泡下的「重新通知」再试");
+        showNotice(`消息已发送，通知失败：${data.notifyError || "任务未启动"}${data.notifyWillRetry ? "，稍后自动重试" : ""}`);
+      } else if (identity === "owner" || identity === "doushabao") {
+        showNotice(notifyOnSend ? "消息已发送，本次未触发通知" : "消息已发送，自动通知已关闭");
       }
     },
     onError: (e) => setError(e instanceof Error ? e.message : "发送失败，再试一次"),
@@ -644,12 +653,11 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
   const [renotifyingId, setRenotifyingId] = useState<number | null>(null);
   const renotify = useMutation({
     mutationFn: (messageId: number) => api.renotify({ messageId }),
+    onMutate: () => setError(""),
     onSuccess: (data) => {
       if (data.alreadySeen) showNotice("对方已经看到这条消息了");
-      else if (data.notifyFailed) showNotice(data.willRetry
-        ? "重新通知暂时没发出去，正在自动重试，稍后再看"
-        : "重新通知没发出去，稍后再点一次重新通知");
-      else showNotice(`已重新通过互联通知 ${data.notified.join("、")}，等他们进办公室回复`);
+      else if (data.notifyFailed) showNotice(`重新通知失败：${data.notifyError || "任务未启动"}${data.willRetry ? "，稍后自动重试" : ""}`);
+      else showNotice(`已重新提交通知，等待处理：${data.notified.join("、")}`);
     },
     onError: (e) => setError(e instanceof Error ? e.message : "重新通知失败，再试一次"),
     onSettled: () => { setRenotifyingId(null); onPosted(); },
@@ -721,22 +729,19 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
     if (rows.length > 0) {
       const pending = rows.filter((r) => !seenIds.has(r.target));
       if (pending.length === 0) return null;
-      const names = pending.map((r) => personName(r.target)).join("、");
-      const attempts = Math.max(...pending.map((r) => r.attempts));
-      if (pending.some((r) => r.state === "failed")) {
-        // Still inside the auto-retry budget: say so instead of declaring
-        // the notification dead the moment one spawn is rejected.
-        if (pending.some((r) => r.state === "failed" && r.willRetry)) {
-          const retryReason = pending.find((r) => r.state === "failed" && r.error)?.error ?? "";
-          const retrySuffix = retryReason ? `（${retryReason.length > 60 ? `${retryReason.slice(0, 60)}…` : retryReason}）` : "";
-          return { text: `互联通知 ${names} 暂时没发出去${retrySuffix}，正在自动重试…`, canRenotify: true, failed: false };
+      const status = pending.map((row) => {
+        const name = personName(row.target);
+        if (row.state === "failed") {
+          const reason = row.error.length > 60 ? `${row.error.slice(0, 60)}…` : row.error;
+          return `${name} 通知失败${reason ? `（${reason}）` : ""}${row.willRetry ? "，稍后自动重试" : ""}`;
         }
-        const reason = pending.find((r) => r.state === "failed" && r.error)?.error ?? "";
-        const suffix = reason ? `（${reason.length > 60 ? `${reason.slice(0, 60)}…` : reason}）` : "";
-        return { text: `互联通知 ${names} 没发出去${suffix}`, canRenotify: true, failed: true };
-      }
-      const waited = attempts > 1 ? `已通知 ${attempts} 次，` : "已通过互联通知 ";
-      return { text: `${waited}${names} · 等待回复…`, canRenotify: ageMs > 90_000, failed: false };
+        if (row.state === "contacted") return `${name} 已联系，等待回复`;
+        const waiting = now - new Date(row.updatedAt).getTime() >= 90_000;
+        const progress = row.target === "doushabao" ? "等待回复" : waiting ? "尚未收到通知回报" : "正在通知";
+        return `${name} ${progress}${row.attempts > 1 ? `（第 ${row.attempts} 次）` : ""}`;
+      });
+      const failed = pending.some((row) => row.state === "failed");
+      return { text: status.join(" · "), canRenotify: failed || ageMs >= 90_000, failed };
     }
     // No tracking row: offer a manual wake-up for a recent message whose
     // addressed accounts still haven't seen it.
@@ -764,15 +769,18 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
   const identityNodeId = identity !== "owner" ? identity : null;
   const draftActive = draft.trim().length > 0;
   useEffect(() => {
-    if (!identityNodeId) return undefined;
+    if (!identityNodeId || !chatVisible) return undefined;
     const report = (presence: "seen" | "typing" | "clear") => {
       void api.setPresence({ id: identityNodeId, presence, channel: conv.kind, recipient: conv.kind === "dm" ? conv.key : "" }).catch(() => { /* presence is best-effort */ });
     };
-    if (!draftActive) { report("seen"); return undefined; }
+    if (!draftActive) {
+      if (nearBottomRef.current && pendingNew === 0) report("seen");
+      return undefined;
+    }
     report("typing");
     const t = window.setInterval(() => report("typing"), 30_000);
     return () => { window.clearInterval(t); report("clear"); };
-  }, [identityNodeId, conv.key, conv.kind, draftActive]);
+  }, [identityNodeId, conv.key, conv.kind, draftActive, lastId, chatVisible, pendingNew]);
 
   // Keep the typing bubble in view when it appears while I'm at the bottom.
   const replyingKey = replying.map((r) => `${r.node.id}:${r.presence}`).join(",");
@@ -869,7 +877,7 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
                           <p aria-live="polite" className={`mt-1 flex items-center justify-end gap-2 px-1 text-right text-[11px] ${ns.failed ? "text-red-400" : "text-[var(--dim)]"}`}>
                             <span>{ns.text}</span>
                             {ns.canRenotify && (
-                              <button type="button" disabled={renotifyingId === m.id}
+                              <button type="button" disabled={renotify.isPending}
                                 aria-label={`重新通过互联通知（消息：${m.body.slice(0, 30)}）`}
                                 onClick={() => { setRenotifyingId(m.id); renotify.mutate(m.id); }}
                                 className="min-h-0 shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] transition hover:border-amber-400/60 disabled:opacity-50">
