@@ -90,3 +90,24 @@ test("a running task for other targets does not suppress a failed peer's retry",
   expect(calls[1]).not.toContain("target=grils-tien");
   expect(calls[1]).not.toContain("target=littel-marlene");
 });
+
+for (const failureKind of ["no_send_tool", "permission_denied"]) {
+  test(`${failureKind} is visible without automatic retries and allows manual recovery`, async () => {
+    const { db, owner, send, call, calls, report } = office();
+    await send("grails-tim");
+    const error = "已核对账号和会话，".repeat(9) + "本次发送未完成";
+    await call("reportNotifyResult", { messageId: 1, target: "grails-tim", attempt: 1, ok: false, error, failureKind });
+    await db.update(schema.notifications).set({ updatedAt: new Date(Date.now() - 310_000) });
+    const state = await call("getState", {}, owner);
+    expect(state).toMatchObject({
+      notifications: [expect.objectContaining({ state: "failed", willRetry: false, error: expect.stringContaining(error) })],
+    });
+    expect(calls).toHaveLength(1);
+    await call("renotify", { messageId: 1 }, owner);
+    expect(calls).toHaveLength(2);
+    const rows = () => db.select().from(schema.notifications).all();
+    expect(rows()[0]?.error).toContain(error);
+    await report(2, true);
+    expect(rows()[0]).toMatchObject({ state: "contacted", error: "" });
+  });
+}

@@ -5,6 +5,7 @@ import type { Actions } from "../../server/src/actions";
 import { useSpaceViewer } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
 import { NODE_ACCENTS, STATUS_COLORS, SpaceScene, type NodeStatus } from "./scene";
+import { readLocation, saveLocation, type ChatLocation } from "./chatLocation";
 
 const FIELDS = actionFields<typeof Actions>();
 type State = ApiResponse<typeof api, "getState">;
@@ -207,9 +208,17 @@ export function App() {
   const isDesktop = useIsDesktop();
 
   // Shared across both views: current view, conversation, speaking identity, drafts, unread.
-  const [view, setView] = useState<"chat" | "office">("chat");
-  const [conv, setConv] = useState<string>("group");
   const viewer = useSpaceViewer();
+  const viewerId = viewer?.you.id || (viewer?.you.owner ? "owner" : null);
+  const restored = useMemo(() => readLocation(viewerId), [viewerId]);
+  const [selection, setSelection] = useState<{ viewerId: string | null; location: ChatLocation } | null>(null);
+  const current = selection && selection.viewerId === viewerId ? selection.location : restored;
+  const { view, conv, mobileChatOpen } = current;
+  const navigate = (change: Partial<ChatLocation>) => {
+    const location = { ...current, ...change };
+    setSelection({ viewerId, location });
+    saveLocation(viewerId, location);
+  };
   const isOwnerViewer = viewer?.you.owner === true;
   const ownNodeId = viewer && !viewer.you.owner ? (PEER_NODE_BY_MUSE_ID[viewer.you.id] ?? null) : null;
   const [pickedIdentity, setIdentity] = useState("owner");
@@ -225,7 +234,6 @@ export function App() {
     setNotifyOnSend(on);
     try { window.localStorage.setItem(NOTIFY_ON_SEND_KEY, on ? "on" : "off"); } catch { /* private mode */ }
   };
-  const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [dossierId, setDossierId] = useState<string | null>(null);
   const [projectSel, setProjectSel] = useState<number | "new" | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -251,17 +259,25 @@ export function App() {
 
   const conversations = useMemo<Conversation[]>(() => {
     const viewing = view === "chat" && (isDesktop || mobileChatOpen);
+    // Local history initialization can mark old messages read even on a
+    // peer's first visit. Keep targeted notifications until their own receipt.
+    const peer = nodes.find((n) => n.id === ownNodeId);
+    const targeted = new Set(notifications.filter((row) => row.target === ownNodeId).map((row) => row.messageId));
     const build = (key: string, kind: "group" | "dm", node: NodeRow | null, title: string): Conversation => {
       const msgs = messages.filter((m) => (kind === "group" ? m.channel === "group" : m.channel === "dm" && m.recipient === key));
-      const unread = viewing && key === conv ? 0 : msgs.filter((m) => m.id > (lastRead[key] ?? 0)).length;
+      const seenAt = Date.parse(peer?.seenMarks[key] ?? "");
+      const unread = viewing && key === conv ? 0 : msgs.filter((m) => {
+        if (peer && targeted.has(m.id)) return !(seenAt >= Date.parse(m.createdAt));
+        return m.id > (lastRead[key] ?? 0);
+      }).length;
       return { key, kind, node, title, messages: msgs, last: msgs.at(-1) ?? null, unread };
     };
     const list = [build("group", "group", null, "办公室群聊"), ...nodes.map((n) => build(n.id, "dm", n, n.name))];
     // QQ order: most recent conversation first; ones without messages keep employee order at the bottom.
     return list.sort((a, b) => (b.last?.id ?? 0) - (a.last?.id ?? 0));
-  }, [nodes, messages, lastRead, view, isDesktop, mobileChatOpen, conv]);
+  }, [nodes, messages, notifications, ownNodeId, lastRead, view, isDesktop, mobileChatOpen, conv]);
 
-  // First load: history that already existed counts as read; only new arrivals badge.
+  // Initialize local history. Targeted peer messages use server receipts above.
   const initRef = useRef(false);
   useEffect(() => {
     if (initRef.current || nodes.length === 0) return;
@@ -274,7 +290,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodes]);
 
-  const activeConv = conversations.find((c) => c.key === conv) ?? conversations[0] ?? null;
+  const activeConv = conversations.find((c) => c.key === conv) ?? null;
   const activeLastId = activeConv?.last?.id ?? 0;
   // Viewing a conversation marks it read, including messages that arrive while it is open.
   useEffect(() => {
@@ -292,13 +308,13 @@ export function App() {
   const blocked = openTasks.filter((t) => nodes.find((n) => n.id === t.assignee)?.status === "offline").length;
   const waiting = openTasks.filter((t) => nodes.find((n) => n.id === t.assignee)?.status === "idle").length;
 
-  const openConversation = (key: string) => { setConv(key); setMobileChatOpen(true); };
+  const openConversation = (key: string) => navigate({ view: "chat", conv: key, mobileChatOpen: true });
   const backToChat = () => {
     // Tapping the new-message badge lands in the conversation with the newest unread message.
     const withUnread = conversations.filter((c) => c.unread > 0 && c.last);
     const newest = withUnread.sort((a, b) => (b.last?.id ?? 0) - (a.last?.id ?? 0))[0];
     if (newest) openConversation(newest.key);
-    setView("chat");
+    else navigate({ view: "chat" });
   };
 
   if (!state.data) {
@@ -333,8 +349,8 @@ export function App() {
           onDraftChange={(text) => setDrafts((prev) => ({ ...prev, [conv]: text }))}
           mobileChatOpen={mobileChatOpen}
           onOpenConversation={openConversation}
-          onBackToList={() => setMobileChatOpen(false)}
-          onOpenOffice={() => setView("office")}
+          onBackToList={() => navigate({ mobileChatOpen: false })}
+          onOpenOffice={() => navigate({ view: "office" })}
           onPosted={invalidate}
           now={now}
         />
@@ -539,6 +555,34 @@ function renderBody(body: string, names: string[], own: boolean): ReactNode[] {
   return parts;
 }
 
+function ManualReminder({ name, message }: { name: string; message: MessageRow }) {
+  const [result, setResult] = useState<"idle" | "copied" | "select">("idle");
+  const conversation = message.channel === "group" ? "群聊" : "与你的私聊";
+  const text = `${name}，请进入互联办公室（hu-lian-3d-kong-jian），查看${conversation}中的消息 #${message.id}，并在原会话回复。`;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setResult("copied");
+    } catch {
+      setResult("select");
+    }
+  };
+  return (
+    <div className="max-w-full text-[var(--dim)]">
+      <button type="button" onClick={() => void copy()} className="py-1 text-[var(--accent)] underline">
+        复制给 {name} 的提醒
+      </button>
+      {result === "copied" && <p role="status">已复制，请粘贴到对方的互联会话发送。</p>}
+      {result === "select" && (
+        <label className="block">请手动复制后发给对方
+          <textarea readOnly value={text} rows={4} onFocus={(e) => e.currentTarget.select()}
+            className="mt-1 block w-full select-text rounded border border-[var(--border)] bg-[var(--surface)] p-2" />
+        </label>
+      )}
+    </div>
+  );
+}
+
 function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft, onDraftChange, onBackToList, onOpenOffice, onPosted, now }: {
   conv: Conversation;
   nodes: NodeRow[];
@@ -721,7 +765,7 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
    * never got a notification, e.g. sent before tracking existed). Hidden
    * once every addressed account has seen the message.
    */
-  const notifyStatusOf = (m: MessageRow): { text: string; canRenotify: boolean; failed: boolean } | null => {
+  const notifyStatusOf = (m: MessageRow): { text: string; canRenotify: boolean; failed: boolean; manualTargets?: string[] } | null => {
     if (identity !== "owner" && identity !== "doushabao") return null;
     const seenIds = new Set(seenBy(m).map((n) => n.id));
     const rows = notifications.filter((n) => n.messageId === m.id);
@@ -732,16 +776,18 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
       const status = pending.map((row) => {
         const name = personName(row.target);
         if (row.state === "failed") {
-          const reason = row.error.length > 60 ? `${row.error.slice(0, 60)}…` : row.error;
-          return `${name} 通知失败${reason ? `（${reason}）` : ""}${row.willRetry ? "，稍后自动重试" : ""}`;
+          return `${name} 通知失败${row.error ? `（${row.error}）` : ""}${row.willRetry ? "，稍后自动重试" : ""}`;
         }
         if (row.state === "contacted") return `${name} 已联系，等待回复`;
         const waiting = now - new Date(row.updatedAt).getTime() >= 90_000;
         const progress = row.target === "doushabao" ? "等待回复" : waiting ? "尚未收到通知回报" : "正在通知";
-        return `${name} ${progress}${row.attempts > 1 ? `（第 ${row.attempts} 次）` : ""}`;
+        const previous = row.error ? `，上次失败：${row.error}` : "";
+        return `${name} ${progress}${row.attempts > 1 ? `（第 ${row.attempts} 次）` : ""}${previous}`;
       });
       const failed = pending.some((row) => row.state === "failed");
-      return { text: status.join(" · "), canRenotify: failed || ageMs >= 90_000, failed };
+      const manualTargets = pending.filter((r) => r.state === "failed" && r.target !== "doushabao")
+        .map((r) => personName(r.target));
+      return { text: status.join("\n"), canRenotify: failed || ageMs >= 90_000, failed, manualTargets };
     }
     // No tracking row: offer a manual wake-up for a recent message whose
     // addressed accounts still haven't seen it.
@@ -768,19 +814,22 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
   // every 30s), cleared on leave. Best-effort: failures stay silent.
   const identityNodeId = identity !== "owner" ? identity : null;
   const draftActive = draft.trim().length > 0;
+  const seenAt = nodes.find((node) => node.id === identityNodeId)?.seenMarks[conv.key];
+  const latest = messages.at(-1);
+  const needsReceipt = !!latest && !(seenAt && Date.parse(seenAt) >= Date.parse(latest.createdAt));
   useEffect(() => {
     if (!identityNodeId || !chatVisible) return undefined;
     const report = (presence: "seen" | "typing" | "clear") => {
       void api.setPresence({ id: identityNodeId, presence, channel: conv.kind, recipient: conv.kind === "dm" ? conv.key : "" }).catch(() => { /* presence is best-effort */ });
     };
     if (!draftActive) {
-      if (nearBottomRef.current && pendingNew === 0) report("seen");
+      if (needsReceipt && nearBottomRef.current && pendingNew === 0) report("seen");
       return undefined;
     }
     report("typing");
     const t = window.setInterval(() => report("typing"), 30_000);
     return () => { window.clearInterval(t); report("clear"); };
-  }, [identityNodeId, conv.key, conv.kind, draftActive, lastId, chatVisible, pendingNew]);
+  }, [identityNodeId, conv.key, conv.kind, draftActive, lastId, chatVisible, pendingNew, needsReceipt]);
 
   // Keep the typing bubble in view when it appears while I'm at the bottom.
   const replyingKey = replying.map((r) => `${r.node.id}:${r.presence}`).join(",");
@@ -874,8 +923,11 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
                         const ns = notifyStatusOf(m);
                         if (!ns) return null;
                         return (
-                          <p aria-live="polite" className={`mt-1 flex items-center justify-end gap-2 px-1 text-right text-[11px] ${ns.failed ? "text-red-400" : "text-[var(--dim)]"}`}>
-                            <span>{ns.text}</span>
+                          <div className="mt-1 flex max-w-full flex-col items-end gap-1 px-1 text-right text-[12px]">
+                            <span aria-live="polite" className={`max-w-full select-text whitespace-pre-wrap [overflow-wrap:anywhere] ${ns.failed ? "text-red-400" : "text-[var(--dim)]"}`}>{ns.text}</span>
+                            {ns.manualTargets?.map((name) => (
+                              <ManualReminder key={name} name={name} message={m} />
+                            ))}
                             {ns.canRenotify && (
                               <button type="button" disabled={renotify.isPending}
                                 aria-label={`重新通过互联通知（消息：${m.body.slice(0, 30)}）`}
@@ -884,7 +936,7 @@ function ChatWindow({ conv, nodes, notifications, identity, notifyOnSend, draft,
                                 {renotifyingId === m.id ? "通知中…" : "重新通知"}
                               </button>
                             )}
-                          </p>
+                          </div>
                         );
                       })()}
                       {conv.kind === "dm" && (
